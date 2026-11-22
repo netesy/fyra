@@ -71,7 +71,7 @@ void LivenessAnalysis::run(ir::Function& func) {
     // Compute live ranges by finding def and last use
     for (auto& [instr, num] : instrNumbering) {
         // We only care about instructions that define a value
-        if (instr->getType()->getTypeID() != ir::Type::VoidTyID) {
+        if (instr->getType() && instr->getType()->getTypeID() != ir::Type::VoidTyID) {
             liveRanges[instr] = {num, num}; // Initialize range to def site
         }
     }

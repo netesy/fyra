@@ -1927,6 +1927,123 @@ void X64Architecture::emitCall(CodeGen& cg, ir::Instruction& i) {
             windowsShadowBytes = 32 + numStack * 8;
             if (windowsShadowBytes % 16) windowsShadowBytes += 8;
             if (windowsShadowBytes) *os << "  sub rsp, " << windowsShadowBytes << "\n";
+
+            // Parallel-move resolution: argument sources may themselves live
+            // in ABI argument registers (e.g. arg2 in rcx while arg1's
+            // destination is rcx). Emitting `mov`s in operand order would
+            // clobber those sources, so moves whose source is another pending
+            // destination are deferred, and unbreakable cycles are staged
+            // through a volatile scratch register.
+            struct ArgMove {
+                std::string dest;
+                std::string src;
+                bool isGlobal;
+                bool isFloat;
+            };
+            std::vector<ArgMove> gprMoves, xmmMoves;
+            std::vector<std::pair<size_t, std::pair<std::string, bool>>> stackMoves;
+            auto isGprReg = [](const std::string& s) -> bool {
+                std::string b = s;
+                if (!b.empty() && b[0] == '%') b = b.substr(1);
+                static const char* names[] = {
+                    "rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp",
+                    "r8","r9","r10","r11","r12","r13","r14","r15",
+                    "eax","ebx","ecx","edx","esi","edi","ebp","esp",
+                    "r8d","r9d","r10d","r11d","r12d","r13d","r14d","r15d"};
+                for (auto* n : names) if (b == n) return true;
+                return false;
+            };
+            auto isXmmReg = [](const std::string& s) -> bool {
+                std::string b = s;
+                if (!b.empty() && b[0] == '%') b = b.substr(1);
+                if (b.rfind("xmm", 0) != 0 || b.size() < 4) return false;
+                for (size_t i = 3; i < b.size(); ++i)
+                    if (!isdigit((unsigned char)b[i])) return false;
+                return true;
+            };
+            auto canonReg = [&](const std::string& s, bool xmmFile) -> std::string {
+                if (xmmFile) return isXmmReg(s) ? s : "";
+                if (!isGprReg(s)) return "";
+                std::string b = s;
+                if (!b.empty() && b[0] == '%') b = b.substr(1);
+                return to64BitReg(b);
+            };
+            auto emitArgMove = [&](const ArgMove& mv) {
+                if (mv.isFloat) {
+                    if (isDirectGprRegister(mv.src)) {
+                        *os << "  movq " << mv.dest << ", " << to64BitReg(mv.src) << "\n";
+                    } else {
+                        *os << "  movsd " << mv.dest << ", " << mv.src << "\n";
+                    }
+                } else if (mv.isGlobal) {
+                    *os << "  lea " << mv.dest << ", " << mv.src << "\n";
+                } else {
+                    *os << "  mov " << mv.dest << ", " << mv.src << "\n";
+                }
+            };
+            auto emitParallel = [&](std::vector<ArgMove>& moves, bool xmmFile,
+                                    std::vector<std::string> scratchPool) {
+                const size_t n = moves.size();
+                std::vector<char> done(n, 0);
+                size_t left = n;
+                while (left) {
+                    bool progress = false;
+                    for (size_t k = 0; k < n; ++k) {
+                        if (done[k]) continue;
+                        std::string srcReg = canonReg(moves[k].src, xmmFile);
+                        bool blocked = false;
+                        if (!srcReg.empty()) {
+                            for (size_t m = 0; m < n; ++m) {
+                                if (m == k || done[m]) continue;
+                                if (canonReg(moves[m].dest, xmmFile) == srcReg) {
+                                    blocked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!blocked) {
+                            emitArgMove(moves[k]);
+                            done[k] = 1;
+                            --left;
+                            progress = true;
+                        }
+                    }
+                    if (!progress) {
+                        // Pure register cycle: stage every pending move that
+                        // reads the chosen source through one scratch register.
+                        size_t victim = n;
+                        for (size_t k = 0; k < n; ++k)
+                            if (!done[k] && !canonReg(moves[k].src, xmmFile).empty()) { victim = k; break; }
+                        if (victim == n) break; // nothing register-sourced; emit rest
+                        std::string srcReg = canonReg(moves[victim].src, xmmFile);
+                        std::string scratch;
+                        for (const auto& cand : scratchPool) {
+                            std::string cc = canonReg(cand, xmmFile);
+                            if (cc.empty()) continue;
+                            bool used = false;
+                            for (size_t m = 0; m < n && !used; ++m) {
+                                if (done[m]) continue;
+                                if (canonReg(moves[m].dest, xmmFile) == cc ||
+                                    canonReg(moves[m].src, xmmFile) == cc) used = true;
+                            }
+                            if (!used) { scratch = cand; break; }
+                        }
+                        if (scratch.empty()) {
+                            // No scratch available: emit remaining moves in
+                            // order (best effort; requires 5+ live arg regs).
+                            for (size_t k = 0; k < n; ++k)
+                                if (!done[k]) { emitArgMove(moves[k]); done[k] = 1; --left; }
+                            break;
+                        }
+                        // Save the old source value, then redirect every pending
+                        // move reading it to the scratch.
+                        *os << "  mov " << scratch << ", " << moves[victim].src << "\n";
+                        for (size_t m = 0; m < n; ++m)
+                            if (!done[m] && canonReg(moves[m].src, xmmFile) == srcReg)
+                                moves[m].src = scratch;
+                    }
+                }
+            };
             for (size_t j = 1; j < i.getOperands().size(); ++j) {
                 ir::Value* argVal = i.getOperands()[j]->get();
                 size_t paramIdx = j - 1;
@@ -1943,31 +2060,36 @@ void X64Architecture::emitCall(CodeGen& cg, ir::Instruction& i) {
                                    (dynamic_cast<ir::GlobalValue*>(argVal) != nullptr && !dynamic_cast<ir::Function*>(argVal));
                 std::string argOp = cg.getValueAsOperand(argVal);
 
-                if (paramIdx < 4) {
-                    if (isFloat) {
-                        std::string reg = floatArgRegs[paramIdx];
-                        if (isDirectGprRegister(argOp)) {
-                            *os << "  movq " << reg << ", " << to64BitReg(argOp) << "\n";
-                        } else {
-                            *os << "  movsd " << reg << ", " << argOp << "\n";
-                        }
-                    } else {
-                        std::string reg = getRegisterName(integerArgRegs[paramIdx], argVal->getType());
-                        if (argIsGlobal) {
-                            *os << "  lea " << reg << ", " << argOp << "\n";
-                        } else {
-                            *os << "  mov " << reg << ", " << argOp << "\n";
-                        }
-                    }
+                if (paramIdx >= 4) {
+                    stackMoves.push_back({paramIdx, {argOp, argIsGlobal}});
+                    continue;
+                }
+                ArgMove mv;
+                mv.src = argOp;
+                mv.isGlobal = argIsGlobal;
+                mv.isFloat = isFloat;
+                if (isFloat) {
+                    mv.dest = floatArgRegs[paramIdx];
+                    xmmMoves.push_back(mv);
                 } else {
-                    size_t stackOff = paramIdx * 8;
-                    if (argIsGlobal) {
-                        *os << "  lea rax, " << argOp << "\n";
-                        *os << "  mov [rsp + " << stackOff << "], rax\n";
-                    } else {
-                        *os << "  mov rax, " << argOp << "\n";
-                        *os << "  mov [rsp + " << stackOff << "], rax\n";
-                    }
+                    mv.dest = getRegisterName(integerArgRegs[paramIdx], argVal->getType());
+                    gprMoves.push_back(mv);
+                }
+            }
+            // XMM moves only read GPR sources; run them before GPR moves so
+            // they observe pre-call register values.
+            emitParallel(xmmMoves, true, {"xmm4", "xmm5"});
+            emitParallel(gprMoves, false, {"rax", "r10", "r11", "rsi", "rdi"});
+            // Stack arguments go through rax scratch space; safe now that all
+            // register moves have consumed their sources.
+            for (const auto& sm : stackMoves) {
+                size_t stackOff = sm.first * 8;
+                if (sm.second.second) {
+                    *os << "  lea rax, " << sm.second.first << "\n";
+                    *os << "  mov [rsp + " << stackOff << "], rax\n";
+                } else {
+                    *os << "  mov rax, " << sm.second.first << "\n";
+                    *os << "  mov [rsp + " << stackOff << "], rax\n";
                 }
             }
         } else {

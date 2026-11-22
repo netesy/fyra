@@ -4,6 +4,7 @@
 #include "ir/BasicBlock.h"
 #include "ir/Function.h"
 #include "ir/PhiNode.h"
+#include "ir/Type.h"
 #include "ir/Use.h"
 #include <vector>
 #include <set>
@@ -110,7 +111,7 @@ static void fixupPredecessorBranches(ir::BasicBlock* deadBB) {
                 ir::Value* aliveTarget = (trueTarget == deadBB) ? falseTarget : trueTarget;
                 if (aliveTarget && aliveTarget != deadBB) {
                     auto jmp = std::make_unique<ir::Instruction>(
-                        userInst->getType(), ir::Instruction::Jmp, std::vector<ir::Value*>{aliveTarget}, pred
+                        ir::VoidType::get(), ir::Instruction::Jmp, std::vector<ir::Value*>{aliveTarget}, pred
                     );
                     auto& instrs = pred->getInstructions();
                     for (auto it = instrs.begin(); it != instrs.end(); ++it) {

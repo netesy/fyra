@@ -6,6 +6,7 @@
 #include "ir/BasicBlock.h"
 #include "ir/PhiNode.h"
 #include "ir/Function.h"
+#include "ir/Type.h"
 #include <algorithm>
 #include <vector>
 #include <set>
@@ -96,7 +97,7 @@ bool ControlFlowSimplification::simplifyConstantBranches(ir::Function& func) {
 
         if (!target) continue;
 
-        auto jmp = std::make_unique<ir::Instruction>(nullptr, ir::Instruction::Jmp, std::vector<ir::Value*>{target}, bb);
+        auto jmp = std::make_unique<ir::Instruction>(ir::VoidType::get(), ir::Instruction::Jmp, std::vector<ir::Value*>{target}, bb);
         bb->getInstructions().pop_back();
         bb->getInstructions().push_back(std::move(jmp));
 
@@ -151,7 +152,7 @@ static void fixupPredecessorBranches(ir::BasicBlock* deadBB) {
                 ir::Value* aliveTarget = (trueTarget == deadBB) ? falseTarget : trueTarget;
                 if (aliveTarget && aliveTarget != deadBB) {
                     auto jmp = std::make_unique<ir::Instruction>(
-                        userInst->getType(), ir::Instruction::Jmp, std::vector<ir::Value*>{aliveTarget}, pred
+                        ir::VoidType::get(), ir::Instruction::Jmp, std::vector<ir::Value*>{aliveTarget}, pred
                     );
                     auto& instrs = pred->getInstructions();
                     for (auto it = instrs.begin(); it != instrs.end(); ++it) {
