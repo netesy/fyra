@@ -2776,16 +2776,55 @@ void X64Architecture::emitCast(CodeGen& cg, ir::Instruction& i, const ir::Type* 
                 }
             }
         } else {
+            // float <-> double needs a real convert, not a mov: cvtsd2ss /
+            // cvtss2sd through the scratch xmm, then a sized move to dest.
+            bool fromSingle = from && from->isFloatTy();
+            bool toSingle = to && to->isFloatTy();
+            if (from && to && from->isFloatingPoint() && to->isFloatingPoint() &&
+                fromSingle != toSingle) {
+                const char* cvt = toSingle ? "cvtsd2ss" : "cvtss2sd";
+                const char* move = toSingle ? "movss" : "movsd";
+                if (abi == X64ABI::Windows) {
+                    *os << "  " << cvt << " " << fpScratch << ", " << srcOp << "\n";
+                    *os << "  " << move << " " << destOp << ", " << fpScratch << "\n";
+                } else {
+                    *os << "  " << cvt << " " << srcOp << ", " << fpScratch << "\n";
+                    *os << "  " << move << " " << fpScratch << ", " << destOp << "\n";
+                }
+            } else {
             bool is32 = is32BitType(to);
             bool srcIs32 = is32BitType(from) || is32BitRegisterName(srcOp);
             std::string regRax = is32 ? eax : rax;
             std::string srcRax = srcIs32 ? eax : rax;
             emitMov(cg, os, srcOp, srcRax, srcIs32);
             emitMov(cg, os, regRax, destOp, is32);
+            }
         }
     } else {
         auto& as = cg.getAssembler();
         ir::Instruction::Opcode op = i.getOpcode();
+        // float <-> double Cast needs a real convert: stack slots hold raw
+        // 64-bit values (f64 bits for doubles, f32-in-low32 for floats), so
+        // go through xmm0 with cvtsd2ss / cvtss2sd.
+        if (op == ir::Instruction::Cast) {
+            const ir::Type* fromTy = i.getOperands().empty() ? nullptr : i.getOperands()[0]->get()->getType();
+            const ir::Type* toTy = i.getType();
+            if (fromTy && toTy && fromTy->isFloatingPoint() && toTy->isFloatingPoint() &&
+                fromTy->isFloatTy() != toTy->isFloatTy()) {
+                emitLoadValue(cg, as, i.getOperands()[0]->get(), 0); // rax = slot bits
+                if (toTy->isFloatTy()) {
+                    as.emitBytes({0x66, 0x48, 0x0F, 0x6E, 0xC0}); // movq xmm0, rax
+                    as.emitBytes({0xF2, 0x0F, 0x5A, 0xC0});       // cvtsd2ss xmm0, xmm0
+                    as.emitBytes({0x66, 0x0F, 0x7E, 0xC0});       // movd eax, xmm0
+                } else {
+                    as.emitBytes({0x66, 0x0F, 0x6E, 0xC0});       // movd xmm0, eax
+                    as.emitBytes({0xF3, 0x0F, 0x5A, 0xC0});       // cvtss2sd xmm0, xmm0
+                    as.emitBytes({0x66, 0x48, 0x0F, 0x7E, 0xC0}); // movq rax, xmm0
+                }
+                emitStoreResult(cg, i, 0);
+                return;
+            }
+        }
         emitLoadValue(cg, as, i.getOperands()[0]->get(), 0);
         if (op == ir::Instruction::Sltof || op == ir::Instruction::SWtoF || op == ir::Instruction::UWtoF || op == ir::Instruction::Ultof) {
             as.emitBytes({0xF2, 0x48, 0x0F, 0x2A, 0xC0}); // cvtsi2sd xmm0, rax
