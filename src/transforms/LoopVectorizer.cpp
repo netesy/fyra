@@ -774,6 +774,33 @@ bool LoopVectorizer::performTransformation(ir::Function& func) {
             }
         }
         if (!isLegal) continue;
+
+        // The vector/epilogue skeletons consume the loop bound and each
+        // memory base through preheader/epilogue-header copies.  A value
+        // defined inside the loop body is deleted by this transform, which
+        // would leave those copies dangling — require them to be defined
+        // outside the loop.
+        auto definedInsideLoop = [&](ir::Value* v) {
+            auto* def = dynamic_cast<ir::Instruction*>(v);
+            if (!def) return false;
+            auto* parent = def->getParent();
+            if (parent == headerBB || parent == bodyBB || parent == latchBB)
+                return true;
+            if (plan.predication &&
+                (parent == plan.predication->thenBlock ||
+                 parent == plan.predication->elseBlock ||
+                 parent == plan.predication->mergeBlock))
+                return true;
+            return false;
+        };
+        bool externalValues = !definedInsideLoop(plan.boundVal);
+        for (auto& access : plan.memoryAccesses)
+            externalValues = externalValues && access.base &&
+                             !definedInsideLoop(access.base);
+        if (!externalValues) {
+            logDiag("reject: loop bound or memory base defined inside loop body");
+            continue;
+        }
         if (!plan.memoryAccesses.empty())
             logDiag("memory: unit stride " + plan.mainElemType->toString());
 
