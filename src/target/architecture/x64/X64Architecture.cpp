@@ -680,7 +680,9 @@ void X64Architecture::emitFunctionPrologue(CodeGen& cg, ir::Function& func) {
                         emitRegMem(as, (r >= 8 ? 0x4C : 0x48), 0x89, r & 7, cg.getStackOffsets()[param.get()]);
                     }
                 } else {
-                    uint8_t paramStackOff = (uint8_t)(16 + j * 8);
+                    // Incoming stack arguments live at [rbp + 16 + j*8]; keep the
+                    // offset wide — uint8_t truncation corrupts params >= 30.
+                    int32_t paramStackOff = 16 + j * 8;
                     emitRegMem(as, 0x48, 0x8B, 0, paramStackOff);
                     emitRegMem(as, 0x48, 0x89, 0, cg.getStackOffsets()[param.get()]);
                 }
@@ -2277,8 +2279,15 @@ void X64Architecture::emitCall(CodeGen& cg, ir::Instruction& i) {
                 }
             } else if (abi == X64ABI::Windows) {
                 emitLoadValue(cg, cg.getAssembler(), i.getOperands()[j]->get(), 0); // Load to RAX
-                uint8_t offset = (uint8_t)((j - 1) * 8);
-                cg.getAssembler().emitBytes({0x48, 0x89, 0x44, 0x24, offset}); // mov [rsp + offset], rax
+                // mov [rsp + offset], rax — disp8 only covers -128..127, so
+                // stack args at offset >= 128 need the disp32 ModRM form.
+                uint32_t offset = static_cast<uint32_t>((j - 1) * 8);
+                if (offset <= 127) {
+                    cg.getAssembler().emitBytes({0x48, 0x89, 0x44, 0x24, (uint8_t)offset});
+                } else {
+                    cg.getAssembler().emitBytes({0x48, 0x89, 0x84, 0x24});
+                    cg.getAssembler().emitDWord(offset);
+                }
             }
         }
         if (isDirectCall) {
@@ -4196,8 +4205,14 @@ void X64Architecture::emitNativeLibraryCall(CodeGen& cg, const std::string& name
         else { as.emitBytes({0x48, 0x81, 0xC4}); as.emitDWord((uint32_t)bytes); }
     };
     auto emitStackStoreRsp = [&](size_t offset) {
-        // mov [rsp + offset], rax  (offset < 128 for realistic native calls)
-        as.emitBytes({0x48, 0x89, 0x44, 0x24, (uint8_t)offset});
+        // mov [rsp + offset], rax — select disp8 vs disp32 like emitRegMem;
+        // the disp8-only form silently wraps offsets >= 128.
+        if (offset <= 127) {
+            as.emitBytes({0x48, 0x89, 0x44, 0x24, (uint8_t)offset});
+        } else {
+            as.emitBytes({0x48, 0x89, 0x84, 0x24});
+            as.emitDWord(static_cast<uint32_t>(offset));
+        }
     };
     auto emitCallTarget = [&]() {
         as.emitByte(0xE8);
