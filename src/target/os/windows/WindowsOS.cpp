@@ -536,8 +536,12 @@ void WindowsOS::emitGPUCapability(CodeGen& cg, ir::Instruction& i, const Capabil
 
 void WindowsOS::emitHeader(CodeGen& cg) {
     if (auto* os = cg.getTextStream()) {
-        *os << ".section .data\n.align 8\nheap_ptr:\n  .quad __fyra_heap\n";
-        *os << ".section .bss\n.align 16\n__fyra_heap:\n  .zero 67108864\n";
+        // x64 lowers IR alloc to stack storage and needs no bump arena; other
+        // architectures still carve cells from the shared heap_ptr cursor.
+        if (cg.getTargetInfo()->getArch() != target::Arch::X64) {
+            *os << ".section .data\n.align 8\nheap_ptr:\n  .quad __fyra_heap\n";
+            *os << ".section .bss\n.align 16\n__fyra_heap:\n  .zero 67108864\n";
+        }
         *os << ".text\n";
     }
 }

@@ -16,6 +16,9 @@ struct X64FrameLayout {
     std::vector<std::string> usedCalleeRegs;
     int stackAlloc = 0;
     bool isZeroFrame = false;
+    // Fixed rbp-relative offsets for IR Alloc pointees, assigned once per
+    // function so Alloc storage is loop-invariant and thread-local.
+    std::map<const ir::Instruction*, int> allocOffsets;
 
     bool permitsBareReturn() const {
         return isZeroFrame;

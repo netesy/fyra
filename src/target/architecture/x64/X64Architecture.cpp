@@ -16,21 +16,6 @@
 
 namespace target {
 
-// Windows x64: IR alloc carves cells from the module-local bump arena. Cells
-// must die with the invocation that created them, so each function containing
-// an Alloc saves heap_ptr in its frame at entry and restores it at the
-// epilogue. Without the rewind the cursor leaked one cell per dynamic store
-// and overran the 64MB arena into adjacent .data in long-running programs.
-static bool functionHasAlloc(ir::Function& func) {
-    for (auto& bb : func.getBasicBlocks())
-        for (auto& instr : bb->getInstructions()) {
-            auto op = instr->getOpcode();
-            if (op == ir::Instruction::Alloc || op == ir::Instruction::Alloc4 || op == ir::Instruction::Alloc16) return true;
-        }
-    return false;
-}
-static std::map<ir::Function*, int32_t> allocCursorSlots_;
-
 static std::string to8BitReg(const std::string& reg) {
     if (reg == "%rax" || reg == "rax" || reg == "%eax" || reg == "eax") return "%al";
     if (reg == "%rcx" || reg == "rcx" || reg == "%ecx" || reg == "ecx") return "%cl";
@@ -489,7 +474,33 @@ X64FrameLayout X64Architecture::computeFrameLayout(CodeGen& cg, ir::Function& fu
                 }
             }
         }
-        if (functionHasAlloc(func)) { allocCursorSlots_[&func] = -curFrame; curFrame += 8; }
+        // IR Alloc pointees are carved from the fixed frame once per function.
+        // Bumping RSP at the Alloc instruction would drift without bound when
+        // the instruction sits inside a loop, and any shared/global cursor is
+        // unsafe once worker threads run concurrently.
+        for (auto& bb : func.getBasicBlocks()) {
+            for (auto& instr : bb->getInstructions()) {
+                auto opc = instr->getOpcode();
+                uint64_t allocSize = 0;
+                if (opc == ir::Instruction::Alloc4) allocSize = 4;
+                else if (opc == ir::Instruction::Alloc16) allocSize = 16;
+                else if (opc == ir::Instruction::Alloc && !instr->getOperands().empty()) {
+                    if (auto* sizeConst = dynamic_cast<ir::ConstantInt*>(instr->getOperands()[0]->get()))
+                        allocSize = sizeConst->getValue();
+                }
+                if (!allocSize) continue;
+                // Frame slots are claimed as 8-byte cells ending at the
+                // frontier depth, so the pointee must sit at the deep edge of
+                // its reservation with a guard band below it: the next slot's
+                // cell would otherwise overlap the buffer's first bytes.
+                size_t frontier = curFrame;
+                if (frontier % 16) frontier += 16 - (frontier % 16);
+                uint64_t slotBytes = (allocSize + 15) & ~15ULL;
+                int deepEdge = static_cast<int>(frontier + slotBytes);
+                layout.allocOffsets[instr.get()] = -deepEdge;
+                curFrame = deepEdge + 16;
+            }
+        }
         func.setStackFrameSize(curFrame);
         int min_offset = -curFrame;
         for (auto& [val, off] : cg.getStackOffsets()) {
@@ -689,19 +700,6 @@ void X64Architecture::emitFunctionPrologue(CodeGen& cg, ir::Function& func) {
                 j++;
             }
         }
-        // Save the bump cursor so the epilogue can release this invocation's cells.
-        if (functionHasAlloc(func)) {
-            int32_t slot = allocCursorSlots_[&func];
-            if (auto* os = cg.getTextStream()) {
-                *os << "  mov rax, [rip + heap_ptr]\n";
-                *os << "  mov " << formatStackOperand(slot) << ", rax\n";
-            } else {
-                auto& as = cg.getAssembler();
-                ir::GlobalValue hp_val(cg.module.getContext()->getVoidType(), "heap_ptr");
-                emitLoadValue(cg, as, &hp_val, 0);
-                emitRegMem(as, 0x48, 0x89, 0, slot);
-            }
-        }
     }
 }
 
@@ -748,15 +746,8 @@ void X64Architecture::emitFunctionEpilogue(CodeGen& cg, ir::Function& func) {
             as.emitByte(0xC3); // ret
         }
     } else {
-        // Release this invocation's arena cells before unwinding the frame.
-        bool rewind = functionHasAlloc(func);
-        int32_t slot = rewind ? allocCursorSlots_[&func] : 0;
         if (auto* os = cg.getTextStream()) {
             *os << func.getName() << "_epilogue" << ":\n";
-            if (rewind) {
-                *os << "  mov r11, " << formatStackOperand(slot) << "\n";
-                *os << "  mov [rip + heap_ptr], r11\n";
-            }
             *os << "  lea rsp, [rbp - 56]\n";
             *os << "  pop r15\n  pop r14\n  pop r13\n  pop r12\n  pop rdi\n  pop rsi\n  pop rbx\n";
             *os << "  leave\n  ret\n";
@@ -770,12 +761,6 @@ void X64Architecture::emitFunctionEpilogue(CodeGen& cg, ir::Function& func) {
             epilogue_sym.binding = 0; // STB_LOCAL
             cg.addSymbol(epilogue_sym);
 
-            if (rewind) {
-                emitRegMem(as, 0x4C, 0x8B, 3, slot);
-                as.emitBytes({0x4C, 0x89, 0x1D});
-                uint64_t hp_off = as.getCodeSize(); as.emitDWord(0);
-                cg.addRelocation(CodeGen::RelocationInfo{hp_off, "R_X86_64_PC32", -4, "heap_ptr", ".text"});
-            }
             as.emitBytes({0x48, 0x8D, 0x65, 0xC8});
             as.emitBytes({0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C});
             as.emitByte(0x5F); as.emitByte(0x5E); as.emitByte(0x5B);
@@ -3472,23 +3457,59 @@ void X64Architecture::emitAlloc(CodeGen& cg, ir::Instruction& i) {
         }
         return;
     }
+    // Windows x64 carves IR alloc storage from the fixed rbp-relative frame
+    // (see computeFrameLayout): loop-invariant, per-thread, and free of any
+    // shared cursor. The former global heap_ptr bump arena was shared by every
+    // thread without synchronization, so concurrent workers raced the cursor
+    // and each other's save/restore rewind.
     uint64_t size = 8;
+    bool dynamicSize = false;
     if (i.getOpcode() == ir::Instruction::Alloc4) size = 4;
     else if (i.getOpcode() == ir::Instruction::Alloc16) size = 16;
-    else if (!i.getOperands().empty()) { if (auto* sizeConst = dynamic_cast<ir::ConstantInt*>(i.getOperands()[0]->get())) size = sizeConst->getValue(); }
-    uint64_t alignedSize = (size + 7) & ~7;
-    std::string rax = (abi == X64ABI::SystemV) ? "%rax" : "rax";
+    else if (!i.getOperands().empty()) {
+        if (auto* sizeConst = dynamic_cast<ir::ConstantInt*>(i.getOperands()[0]->get())) size = sizeConst->getValue();
+        else dynamicSize = true;
+    }
     std::string dstOp = cg.getValueAsOperand(&i);
+    if (auto* func = i.getParent() ? i.getParent()->getParent() : nullptr) {
+        auto layout = computeFrameLayout(cg, *func);
+        auto slotIt = layout.allocOffsets.find(&i);
+        if (slotIt != layout.allocOffsets.end()) {
+            int frameOff = slotIt->second;
+            if (auto* os = cg.getTextStream()) {
+                *os << "  # Frame Allocation: " << size << " bytes\n";
+                *os << "  lea rax, [rbp + " << frameOff << "]\n";
+                *os << "  mov " << dstOp << ", rax\n";
+            } else {
+                auto& as = cg.getAssembler();
+                emitRegMem(as, 0x48, 0x8D, 0, frameOff); // leaq off(%rbp), %rax
+                emitStoreResult(cg, i, 0);
+            }
+            return;
+        }
+    }
+    if (dynamicSize) {
+        if (auto* os = cg.getTextStream()) {
+            emitMov(cg, os, cg.getValueAsOperand(i.getOperands()[0]->get()), "rax", false);
+            *os << "  add rax, 15\n  and rax, -16\n  sub rsp, rax\n";
+            *os << "  mov " << dstOp << ", rsp\n";
+        } else {
+            auto& as = cg.getAssembler();
+            emitLoadValue(cg, as, i.getOperands()[0]->get(), 0);
+            as.emitBytes({0x48, 0x83, 0xC0, 15, 0x48, 0x83, 0xE0, 0xF0, 0x48, 0x29, 0xC4, 0x48, 0x89, 0xE0});
+            emitStoreResult(cg, i, 0);
+        }
+        return;
+    }
+    uint64_t alignedSize = (size + 15) & ~15ULL;
     if (auto* os = cg.getTextStream()) {
-        *os << "  # Bump Allocation: " << size << " bytes\n";
-        *os << "  mov rax, [rip + heap_ptr]\n";
-        *os << "  mov " << dstOp << ", rax\n";
-        *os << "  add rax, " << alignedSize << "\n";
-        *os << "  mov [rip + heap_ptr], rax\n";
+        *os << "  # Stack Allocation: " << size << " bytes\n";
+        *os << "  sub rsp, " << alignedSize << "\n";
+        *os << "  mov " << dstOp << ", rsp\n";
     } else {
-        auto& as = cg.getAssembler(); ir::GlobalValue hp_val(cg.module.getContext()->getVoidType(), "heap_ptr"); emitLoadValue(cg, as, &hp_val, 0);
-        emitRegMem(as, 0x48, 0x89, 0, cg.getStackOffset(&i)); as.emitBytes({0x48, 0x05}); as.emitDWord(alignedSize);
-        as.emitBytes({0x48, 0x89, 0x05}); uint64_t off = as.getCodeSize(); as.emitDWord(0); cg.addRelocation(CodeGen::RelocationInfo{off, "R_X86_64_PC32", -4, "heap_ptr", ".text"});
+        auto& as = cg.getAssembler();
+        as.emitBytes({0x48, 0x81, 0xEC}); as.emitDWord(static_cast<uint32_t>(alignedSize));
+        emitStoreResult(cg, i, 4);
     }
 }
 
