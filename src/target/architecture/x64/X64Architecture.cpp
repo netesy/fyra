@@ -427,6 +427,34 @@ X64FrameLayout X64Architecture::computeFrameLayout(CodeGen& cg, ir::Function& fu
             }
         }
 
+        // IR Alloc pointees are carved from the fixed frame once per function,
+        // mirroring the Windows path: loop-invariant, per-thread storage with
+        // no shared cursor. Bumping RSP at the Alloc instruction would drift
+        // without bound when the instruction sits inside a loop.
+        int allocFrontier = func.getStackFrameSize();
+        for (auto& bb : func.getBasicBlocks()) {
+            for (auto& instr : bb->getInstructions()) {
+                auto opc = instr->getOpcode();
+                uint64_t allocSize = 0;
+                if (opc == ir::Instruction::Alloc4) allocSize = 4;
+                else if (opc == ir::Instruction::Alloc16) allocSize = 16;
+                else if (opc == ir::Instruction::Alloc && !instr->getOperands().empty()) {
+                    if (auto* sizeConst = dynamic_cast<ir::ConstantInt*>(instr->getOperands()[0]->get()))
+                        allocSize = sizeConst->getValue();
+                }
+                if (!allocSize) continue;
+                // Frame slots are claimed as 8-byte cells ending at the
+                // frontier depth, so the pointee must sit at the deep edge of
+                // its reservation with a guard band below it.
+                if (allocFrontier % 16) allocFrontier += 16 - (allocFrontier % 16);
+                uint64_t slotBytes = (allocSize + 15) & ~15ULL;
+                int deepEdge = static_cast<int>(allocFrontier + slotBytes);
+                layout.allocOffsets[instr.get()] = -deepEdge;
+                allocFrontier = deepEdge + 16;
+            }
+        }
+        func.setStackFrameSize(allocFrontier);
+
         int min_offset = current_offset;
         for (auto& [val, off] : cg.getStackOffsets()) {
             int slotSize = 8;
@@ -439,6 +467,9 @@ X64FrameLayout X64Architecture::computeFrameLayout(CodeGen& cg, ir::Function& fu
                 min_offset = off - slotSize;
             }
         }
+        // Alloc reservations live outside getStackOffsets(); fold their deep
+        // edge into the frame depth so stackAlloc covers them.
+        if (allocFrontier > 0) min_offset = std::min(min_offset, -allocFrontier);
 
         int total_frame = std::abs(min_offset);
         if (total_frame % maxAlign != 0) {
@@ -3440,18 +3471,46 @@ void X64Architecture::emitStore(CodeGen& cg, ir::Instruction& i) {
 }
 
 void X64Architecture::emitAlloc(CodeGen& cg, ir::Instruction& i) {
+    // IR alloc is function-local stack storage. Language heap allocation
+    // uses the explicit memory.alloc capability and its ownership runtime.
+    // Constant sizes are carved from the fixed rbp-relative frame in
+    // computeFrameLayout — identical to the Windows path — so the storage is
+    // loop-invariant and per-thread. Only dynamic sizes keep the stack bump.
+    uint64_t size = 8;
+    bool dynamicSize = false;
+    if (i.getOpcode() == ir::Instruction::Alloc4) size = 4;
+    else if (i.getOpcode() == ir::Instruction::Alloc16) size = 16;
+    else if (!i.getOperands().empty()) {
+        if (auto* sizeConst = dynamic_cast<ir::ConstantInt*>(i.getOperands()[0]->get())) size = sizeConst->getValue();
+        else dynamicSize = true;
+    }
     if (abi == X64ABI::SystemV) {
-        // IR alloc is function-local stack storage. Language heap allocation
-        // uses the explicit memory.alloc capability and its ownership runtime.
+        if (auto* func = i.getParent() ? i.getParent()->getParent() : nullptr) {
+            auto layout = computeFrameLayout(cg, *func);
+            auto slotIt = layout.allocOffsets.find(&i);
+            if (slotIt != layout.allocOffsets.end()) {
+                int frameOff = slotIt->second;
+                if (auto* os = cg.getTextStream()) {
+                    *os << "  # Frame Allocation: " << size << " bytes\n";
+                    *os << "  leaq " << frameOff << "(%rbp), %rax\n";
+                    emitMov(cg, os, "%rax", cg.getValueAsOperand(&i), false);
+                } else {
+                    auto& as = cg.getAssembler();
+                    emitRegMem(as, 0x48, 0x8D, 0, frameOff); // leaq off(%rbp), %rax
+                    emitStoreResult(cg, i, 0);
+                }
+                return;
+            }
+        }
         if (auto* os = cg.getTextStream()) {
-            if (!i.getOperands().empty()) emitMov(cg, os, cg.getValueAsOperand(i.getOperands()[0]->get()), "%rax", false);
-            else *os << "  movq $8, %rax\n";
+            if (dynamicSize) emitMov(cg, os, cg.getValueAsOperand(i.getOperands()[0]->get()), "%rax", false);
+            else *os << "  movq $" << size << ", %rax\n";
             *os << "  addq $15, %rax\n  andq $-16, %rax\n  subq %rax, %rsp\n";
             emitMov(cg, os, "%rsp", cg.getValueAsOperand(&i), false);
         } else {
             auto& as = cg.getAssembler();
-            if (!i.getOperands().empty()) emitLoadValue(cg, as, i.getOperands()[0]->get(), 0);
-            else { as.emitBytes({0x48, 0xB8}); as.emitQWord(8); }
+            if (dynamicSize) emitLoadValue(cg, as, i.getOperands()[0]->get(), 0);
+            else { as.emitBytes({0x48, 0xB8}); as.emitQWord(size); }
             as.emitBytes({0x48, 0x83, 0xC0, 15, 0x48, 0x83, 0xE0, 0xF0, 0x48, 0x29, 0xC4, 0x48, 0x89, 0xE0});
             emitStoreResult(cg, i, 0);
         }
@@ -3462,14 +3521,6 @@ void X64Architecture::emitAlloc(CodeGen& cg, ir::Instruction& i) {
     // shared cursor. The former global heap_ptr bump arena was shared by every
     // thread without synchronization, so concurrent workers raced the cursor
     // and each other's save/restore rewind.
-    uint64_t size = 8;
-    bool dynamicSize = false;
-    if (i.getOpcode() == ir::Instruction::Alloc4) size = 4;
-    else if (i.getOpcode() == ir::Instruction::Alloc16) size = 16;
-    else if (!i.getOperands().empty()) {
-        if (auto* sizeConst = dynamic_cast<ir::ConstantInt*>(i.getOperands()[0]->get())) size = sizeConst->getValue();
-        else dynamicSize = true;
-    }
     std::string dstOp = cg.getValueAsOperand(&i);
     if (auto* func = i.getParent() ? i.getParent()->getParent() : nullptr) {
         auto layout = computeFrameLayout(cg, *func);
